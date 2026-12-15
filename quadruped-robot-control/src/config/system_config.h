@@ -29,11 +29,10 @@ constexpr uint32_t CMD_BAUDRATE = 115200;
 constexpr const char *BT_DEVICE_NAME = "ESP32_Robodog";
 
 /**
- * @brief Optional PS3 controller MAC address placeholder.
- * Set to your controller's MAC address. Disabled by default.
+ * @brief Enable PS3 Bluetooth controller input.
+ * Pair the controller with the ESP32 Bluetooth address printed at startup.
  */
 #define ENABLE_PS3_INPUT 1
-constexpr const char *PS3_MAC_ADDRESS = "02:00:00:00:00:00";
 
 /**
  * @brief PS3 disconnect detection timeout in milliseconds.

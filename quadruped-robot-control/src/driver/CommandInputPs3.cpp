@@ -14,7 +14,7 @@ namespace
     volatile bool gCross = false;
     volatile unsigned long gLastNotifyMs = 0;
     volatile bool gDisconnectLogged = false;
-    bool gConnected = false;
+    volatile bool gConnected = false;
     ILogger *gLogger = nullptr;
 
     void onNotify()
@@ -39,8 +39,26 @@ namespace
     void onConnect()
     {
         gConnected = true;
+        gDisconnectLogged = false;
+        gLastNotifyMs = millis();
+        gLx = 0;
+        gLy = 0;
+        gTriangle = false;
+        gCross = false;
         if (gLogger)
             gLogger->info("PS3", "Controller connected");
+    }
+
+    void onDisconnect()
+    {
+        gConnected = false;
+        gLx = 0;
+        gLy = 0;
+        gTriangle = false;
+        gCross = false;
+        gDisconnectLogged = true;
+        if (gLogger)
+            gLogger->warn("PS3", "Controller disconnected; motion input cleared");
     }
 }
 
@@ -53,7 +71,20 @@ void CommandInputPs3::begin()
 {
     Ps3.attach(onNotify);
     Ps3.attachOnConnect(onConnect);
-    Ps3.begin(PS3_MAC_ADDRESS);
+    Ps3.attachOnDisconnect(onDisconnect);
+    if (!Ps3.begin())
+    {
+        if (gLogger)
+            gLogger->error("PS3", "Bluetooth initialization failed");
+        return;
+    }
+
+    if (gLogger)
+    {
+        String message = "Pair the controller to ESP32 Bluetooth address: ";
+        message += Ps3.getAddress();
+        gLogger->info("PS3", message);
+    }
 }
 
 bool CommandInputPs3::update(Command &command, Mode &mode)
@@ -61,7 +92,8 @@ bool CommandInputPs3::update(Command &command, Mode &mode)
     MotionVector mv{};
     const bool motionChanged = updateMotion(mv);
 
-    const bool connected = (millis() - gLastNotifyMs <= PS3_DISCONNECT_TIMEOUT_MS);
+    const bool connected = gConnected &&
+                           (millis() - gLastNotifyMs <= PS3_DISCONNECT_TIMEOUT_MS);
     Command newCmd = Command::NONE;
 
     if (connected)
@@ -90,7 +122,8 @@ bool CommandInputPs3::update(Command &command, Mode &mode)
 
 bool CommandInputPs3::updateMotion(MotionVector &mv)
 {
-    const bool connected = (millis() - gLastNotifyMs <= PS3_DISCONNECT_TIMEOUT_MS);
+    const bool connected = gConnected &&
+                           (millis() - gLastNotifyMs <= PS3_DISCONNECT_TIMEOUT_MS);
 
     if (!connected)
     {
@@ -98,8 +131,12 @@ bool CommandInputPs3::updateMotion(MotionVector &mv)
         {
             gDisconnectLogged = true;
             gConnected = false;
+            gLx = 0;
+            gLy = 0;
+            gTriangle = false;
+            gCross = false;
             if (gLogger)
-                gLogger->info("PS3", "Controller disconnected (timeout)");
+                gLogger->warn("PS3", "Controller notification timeout; motion input cleared");
         }
         MotionVector zero{};
         const bool wasActive = (mv.forward != 0 || mv.turn != 0 || mv.buttonCommand != Command::NONE);

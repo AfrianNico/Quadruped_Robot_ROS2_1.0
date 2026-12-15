@@ -83,30 +83,42 @@ def _parse_yolo_candidates(
     if output.shape[0] != expected_features and output.shape[1] == expected_features:
         output = output.T
 
-    for det in output.T:
-        total_candidates += 1
-        if det.shape[0] < 5:
-            dropped_bad_shape += 1
-            continue
+    total_candidates = int(output.shape[1])
+    if total_candidates == 0:
+        return detections, total_candidates, dropped_bad_shape, dropped_low_confidence, dropped_invalid_box
 
-        box = det[:4]
-        class_scores = det[4:4 + num_classes] if num_classes > 0 else det[4:5]
-        if class_scores.size == 0:
-            dropped_bad_shape += 1
-            continue
+    score_end = 4 + num_classes if num_classes > 0 else 5
+    if output.shape[0] < 5 or output.shape[0] < score_end and num_classes == 0:
+        dropped_bad_shape = total_candidates
+        return detections, total_candidates, dropped_bad_shape, dropped_low_confidence, dropped_invalid_box
 
-        class_id = int(np.argmax(class_scores))
-        conf = float(class_scores[class_id])
+    class_scores = output[4:score_end, :]
+    if class_scores.shape[0] == 0:
+        dropped_bad_shape = total_candidates
+        return detections, total_candidates, dropped_bad_shape, dropped_low_confidence, dropped_invalid_box
 
-        if conf <= conf_threshold:
-            dropped_low_confidence += 1
-            continue
+    # Filter confidence secara vectorized di NumPy agar tidak melakukan ribuan
+    # iterasi Python per frame yang memakan CPU & menahan GIL.
+    class_ids = np.argmax(class_scores, axis=0)
+    confs = class_scores[class_ids, np.arange(total_candidates)]
+    valid_mask = confs > conf_threshold
+    valid_indices = np.flatnonzero(valid_mask)
+    dropped_low_confidence = total_candidates - int(valid_indices.size)
 
-        x_center, y_center, width_padded, height_padded = box
-        x_center_orig = (x_center - pad_w) / scale
-        y_center_orig = (y_center - pad_h) / scale
-        width_orig = width_padded / scale
-        height_orig = height_padded / scale
+    if valid_indices.size == 0:
+        return detections, total_candidates, dropped_bad_shape, dropped_low_confidence, dropped_invalid_box
+
+    boxes = output[:4, valid_indices]
+    x_centers = (boxes[0] - pad_w) / scale
+    y_centers = (boxes[1] - pad_h) / scale
+    widths_orig = boxes[2] / scale
+    heights_orig = boxes[3] / scale
+
+    for pos, idx in enumerate(valid_indices):
+        x_center_orig = float(x_centers[pos])
+        y_center_orig = float(y_centers[pos])
+        width_orig = float(widths_orig[pos])
+        height_orig = float(heights_orig[pos])
 
         left = max(0, int(x_center_orig - width_orig / 2))
         top = max(0, int(y_center_orig - height_orig / 2))
@@ -117,6 +129,8 @@ def _parse_yolo_candidates(
             dropped_invalid_box += 1
             continue
 
+        class_id = int(class_ids[idx])
+        conf = float(confs[idx])
         class_name = class_names[class_id] if 0 <= class_id < num_classes else str(class_id)
         detections.append(([left, top, width, height], conf, class_name))
 

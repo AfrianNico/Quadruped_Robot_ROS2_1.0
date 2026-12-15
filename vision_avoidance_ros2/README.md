@@ -96,6 +96,17 @@ ros2 launch vision_avoidance_ros2 vision_avoidance.launch.py \
 
 Cek output: `ros2 topic echo /quadruped/cmd_vision`
 
+Saat `debug_view:=true`, gunakan tombol pada jendela preview:
+
+- `S`: simpan foto JPEG.
+- `R`: mulai atau berhenti merekam video AVI.
+- `Q` atau `Esc`: tutup preview; rekaman yang aktif akan disimpan dan ditutup.
+
+Foto dan video memakai frame debug yang sama dengan preview, termasuk bounding box,
+label kelas, confidence, jarak, perintah, dan statistik frame. Status rekaman serta
+panduan tombol ditampilkan di strip bawah. Hasil default masuk ke folder `captures/`
+relatif terhadap direktori kerja; ubah lokasinya dengan `debug_capture_dir:=/path/tujuan`.
+
 ---
 
 ## 4. Parameter baru v0.3.0

@@ -1,46 +1,42 @@
 """
-vision_node.py (v0.3.0)
+vision_node.py (v0.5.2 -- 3-core NPU parallel + PortalStateMachine + debug capture)
 
-Node ROS2 utama. PERUBAHAN dari v0.2.0 (diadaptasi dari pola
-vision_node.py Anda):
-
-  1. Frame buffer + worker thread terpisah dari capture loop.
-     Sebelumnya: timer_callback melakukan capture -> inferensi -> publish
-     SECARA BERURUTAN dalam 1 thread. Kalau inferensi lambat, capture
-     ikut tertahan -> frame yang diproses jadi "basi".
-     Sekarang: capture_callback (timer, cepat) HANYA capture frame lalu
-     taruh ke buffer (deque). Worker thread terpisah mengambil frame dari
-     buffer, jalankan inferensi+keputusan+publish, secepat model sanggup.
-     Capture TIDAK PERNAH tertahan menunggu inferensi selesai.
-
-  2. CAP_PROP_BUFFERSIZE=1 -- paksa cap.read() selalu ambil frame
-     TERBARU dari driver kamera, bukan frame lama dari buffer internal
-     OpenCV/driver.
-
-  3. Model warm-up -- 1x inferensi dummy setelah model dimuat, supaya
-     lonjakan latency "cold start" terjadi saat startup node, bukan saat
-     robot pertama kali menghadapi rintangan sungguhan.
-
-  4. Ground-plane distance estimation (opsional) -- kalau dikonfigurasi
-     di class_mapping.yaml (section `distance`), setiap rintangan yang
-     memiliki referensi di lantai dapat estimasi jarak metrik (meter).
-     Contohnya rintangan VERTICAL dan portal HORIZONTAL yang bbox-nya
-     mencakup kaki sampai lantai.
-
-CATATAN PLATFORM PENTING: cv2.imshow (dev popup preview) sebaiknya
-dipanggil dari MAIN THREAD, bukan dari worker thread -- beberapa platform
-(terutama macOS) mengharuskan ini. Karena itu, worker thread HANYA
-menyiapkan gambar visualisasi (disimpan di memory dengan lock), dan
-window ditampilkan lewat timer terpisah yang berjalan di main thread
-(_preview_timer_callback).
+Arsitektur:
+  1. 3 instance CvModel pada ARM/RK3588, masing-masing di-pin ke NPU core
+     berbeda (core_mask 1, 2, 4 -> NPU_CORE_0, NPU_CORE_1, NPU_CORE_2)
+  2. Frame capture berjalan di thread sendiri (_capture_thread) agar tidak
+     terblokir cv2.imshow di main thread
+  3. 3 inference worker thread mengambil frame dari deque dan menjalankan
+     inferensi NPU secara paralel
+  4. Hasil inferensi terbaru (ordered by frame_id) diproses oleh
+     PortalStateMachine + decide_command + CommandStabilizer lalu di-publish
+  5. Preview debug + foto/rekam video (S/R/Q) berjalan lewat ROS timer di
+     main thread
 """
 
 from __future__ import annotations
 
+# ============================================================================
+# ENV VAR RKNN OPTIMIZATION -- HARUS DI-SET SEBELUM import rknnlite/CvModel
+# ============================================================================
+import math
 import os
+import platform
+
+os.environ.setdefault("RKNN_NPU_CORE", "0,1,2")
+os.environ.setdefault("RKNN_OPTIMIZE", "1")
+os.environ.setdefault("RKNN_TARGET_PLATFORM", "rk3588")
+os.environ.setdefault("RKNN_MEM_OPTIMIZE", "1")
+os.environ.setdefault("RKNN_BATCH_SIZE", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "8")
+os.environ.setdefault("RKNN_NUM_THREADS", "3")
+
+import subprocess
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 import cv2
@@ -51,13 +47,10 @@ from ament_index_python.packages import get_package_share_directory
 from rclpy.node import Node
 from std_msgs.msg import String
 
-# Circuit breaker for error handling
-CIRCUIT_BREAKER_ERROR_THRESHOLD = 10
-CIRCUIT_BREAKER_RESET_INTERVAL_S = 10.0
-
 from vision_avoidance_ros2.command_logic import (
     CommandStabilizer,
     CommandThresholds,
+    PortalStateMachine,
     decide_command,
     emergency_stop_required,
 )
@@ -75,18 +68,32 @@ from vision_avoidance_ros2.yolo_pipeline import (
 )
 
 
+@dataclass(frozen=True)
+class InferenceResult:
+    frame_id: int
+    captured_at: float
+    frame: np.ndarray
+    obstacles: list[Any] | None
+    parse_stats: YoloParseStats | None
+    inference_started_at: float
+    input_bytes: int
+    detections_count: int | None
+
+
 class VisionAvoidanceNode(Node):
     def __init__(self) -> None:
         super().__init__("vision_avoidance_node")
 
         self._declare_parameters()
         p = self.get_parameter
+        self._validate_ros_parameters(p)
 
         self.camera_index = p("camera_index").value
         self.frame_width = p("frame_width").value
         self.frame_height = p("frame_height").value
         self.publish_topic = p("publish_topic").value
         self.capture_rate_hz = p("capture_rate_hz").value
+        self.max_inference_result_age_seconds = p("max_inference_result_age_seconds").value
         self.debug_view = p("debug_view").value
         self.telemetry_enabled = p("telemetry_enabled").value
         self.diagnostics_log_every_n = p("diagnostics_log_every_n").value
@@ -97,14 +104,8 @@ class VisionAvoidanceNode(Node):
         )
         self.obstacle_hold_seconds = max(0.0, float(p("obstacle_hold_seconds").value))
 
-        # ---------------- Parameter validation ----------------
-        if self.frame_width <= 0 or self.frame_height <= 0:
-            raise ValueError("frame_width dan frame_height harus positif")
-        if self.capture_rate_hz <= 0:
-            raise ValueError("capture_rate_hz harus positif")
-
         model_path = p("model_path").value
-        if not model_path:
+        if not model_path.strip():
             raise RuntimeError(
                 "Parameter 'model_path' wajib diisi (tanpa ekstensi file), contoh:\n"
                 "  ros2 run vision_avoidance_ros2 vision_node --ros-args "
@@ -116,13 +117,9 @@ class VisionAvoidanceNode(Node):
             share_dir = get_package_share_directory("vision_avoidance_ros2")
             config_path = os.path.join(share_dir, "config", "class_mapping.yaml")
         cfg = self._load_yaml_config(config_path)
+        self._validate_yaml_config(cfg, config_path, self.frame_height)
 
         self.class_names: list[str] = cfg.get("class_names", [])
-        if not self.class_names:
-            self.get_logger().warn(
-                "class_names kosong di config -- parsing multi-kelas tidak akan "
-                "bekerja dengan benar. Isi config/class_mapping.yaml sesuai model Anda."
-            )
 
         self.conf_threshold = float(cfg.get("confidence_threshold", 0.5))
         self.nms_iou_threshold = float(cfg.get("nms_iou_threshold", 0.45))
@@ -190,25 +187,44 @@ class VisionAvoidanceNode(Node):
             confirmation_frames=self.obstacle_confirmation_frames,
             hold_seconds=self.obstacle_hold_seconds,
         )
+        self._portal_state_machine = PortalStateMachine(
+            portal_class_name=p("portal_class_name").value,
+            stop_area_ratio=p("portal_stop_area_ratio").value,
+            verification_frames=p("portal_verification_frames").value,
+            duck_frames=p("portal_duck_frames").value,
+            verification_confidence=p("portal_verification_confidence").value,
+        )
 
-        # ---------------- Model ----------------
-        self._model: CvModel | None = None
+        # ---------------- Model: 3 instance NPU core (parallel di ARM) ----------------
+        is_arm = platform.machine().lower() in ("aarch64", "arm64")
+        self._models: list[CvModel] = []
+        self._model_core_masks = [1, 2, 4] if is_arm else [0]
+        self._model_locks = [threading.Lock() for _ in self._model_core_masks]
         self._models_ready = False
+        self._model_retry_running = True
+        self._model_retry_stop = threading.Event()
         try:
-            self._model = CvModel(model_path, self.get_logger())
-            self._model.initialize()
+            for i, core_mask in enumerate(self._model_core_masks):
+                m = CvModel(model_path, self.get_logger(), core_mask=core_mask)
+                m.initialize()
+                self._models.append(m)
+                self.get_logger().info(f"Model core {i} (mask={core_mask}) siap.")
             self._models_ready = True
-            self._warm_up_model()
-        except Exception:
+            self._warm_up_models()
+        except Exception as e:
+            for m in self._models:
+                m.release()
+            self._models.clear()
+            self._models_ready = False
             self.get_logger().error(
-                "Gagal memuat model vision. Node tetap berjalan (graceful "
+                f"Gagal memuat model vision: {e}. Node tetap berjalan (graceful "
                 "degradation) tapi TIDAK akan mempublish command sampai "
-                "model berhasil dimuat ulang.",
+                "model berhasil dimuat ulang."
             )
 
-        # Background thread untuk retry load model tiap 30 detik jika belum ready
-        self._model_retry_running = True
-        self._model_retry_thread = threading.Thread(target=self._model_retry_loop, daemon=True)
+        self._model_retry_thread = threading.Thread(
+            target=self._model_retry_loop, daemon=True
+        )
         self._model_retry_thread.start()
 
         # ---------------- Telemetry (opsional) ----------------
@@ -220,14 +236,22 @@ class VisionAvoidanceNode(Node):
             self._telemetry_window = CvMetricsWindow(1.0)
             self.get_logger().info("Telemetry aktif, log ditulis ke folder 'logs/'.")
 
-        # ---------------- Popup preview (opsional, dev) ----------------
+        # ---------------- Popup preview & debug capture (opsional) ----------------
         self._popup_preview_enabled = False
         self._preview_window_name = "vision_avoidance debug"
         self._preview_window_opened = False
+        self._debug_capture_dir = os.path.expanduser(str(p("debug_capture_dir").value))
+        self._preview_fps = min(max(float(self.capture_rate_hz), 1.0), 30.0)
+        self._video_writer: cv2.VideoWriter | None = None
+        self._recording_path: str | None = None
         if self.debug_view:
             if self._has_local_display():
                 self._popup_preview_enabled = True
                 self.get_logger().info("Dev popup preview aktif.")
+                self.get_logger().info(
+                    "Tombol debug: S=foto, R=mulai/berhenti rekam, Q/Esc=tutup preview. "
+                    f"Hasil disimpan di '{self._debug_capture_dir}'."
+                )
             else:
                 self.get_logger().warn(
                     "debug_view diminta tapi tidak ada local display "
@@ -237,57 +261,89 @@ class VisionAvoidanceNode(Node):
         self._diagnostics_frame_counter = 0
         self._last_command: str | None = None
 
-        # ---------------- Frame buffer + worker thread ----------------
-        # deque bawaan Python thread-safe untuk append/popleft tunggal
-        # (dijamin atomik oleh GIL), jadi TIDAK perlu lock tambahan untuk
-        # struktur buffer itu sendiri -- pola yang sama seperti kode tim
-        # kapal Anda.
-        self._frame_buffer: deque = deque(maxlen=self.frame_buffer_size)
-        self._stats = {"processed": 0, "dropped": 0}
+        # FPS tracking untuk debug view
+        self._fps_counter = 0
+        self._fps_start_time = time.perf_counter()
+        self._current_fps = 0.0
 
-        # Lock terpisah HANYA untuk data yang dibaca/ditulis lintas thread
-        # secara bersamaan (gambar preview untuk ditampilkan di main thread).
+        # ---------------- Frame buffer + latest_result (shared) ----------------
+        self._frame_buffer: deque[tuple[int, float, np.ndarray]] = deque(
+            maxlen=self.frame_buffer_size
+        )
+        self._frame_buffer_lock = threading.Lock()
+        self._next_frame_id = 0
+        self._highest_result_frame_id = 0
+        self._latest_result: InferenceResult | None = None
+        self._result_lock = threading.Lock()
+        self._stats = {
+            "processed": 0,
+            "dropped": 0,
+            "stale_results": 0,
+            "superseded_results": 0,
+            "out_of_order_results": 0,
+        }
+        self._last_stale_result_log_time = 0.0
+
         self._preview_lock = threading.Lock()
         self._latest_preview_frame: np.ndarray | None = None
 
         self._running = True
-        self._worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
-        self._worker_thread.start()
-
-        # ---------------- Error tracking (circuit breaker) ----------------
-        self._consecutive_errors = 0
-        self._last_error_reset_time = time.time()
 
         # ---------------- Camera ----------------
         self._camera_retry_count = 0
-        self._max_camera_retries = 3
-        self._camera_last_fail_time = 0.0
-        
-        self.cap = cv2.VideoCapture(self.camera_index)
-        # CAP_PROP_BUFFERSIZE=1: paksa selalu ambil frame TERBARU dari
-        # driver kamera, bukan frame lama yang tertahan di buffer internal
-        # -- penting untuk sistem reaktif real-time seperti ini.
-        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.frame_width)
-        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.frame_height)
-        if not self.cap.isOpened():
-            self.get_logger().error(f"Tidak bisa membuka kamera index {self.camera_index}. Retry mechanism aktif.")
+        self._camera_read_failures = 0
+        self._camera_read_fail_threshold = 5
+        self._camera_backoff_s = 1.0
+        self._camera_max_backoff_s = 10.0
+        self._camera_reopen_cooldown_s = 1.0
+        self._camera_next_retry_time = 0.0
+        self._camera_last_warn_time = 0.0
+        self._camera_warn_interval_s = 5.0
+        self.cap: cv2.VideoCapture | None = None
+        self._open_camera()
+
+        # Kesehatan capture thread (dibaca main thread, tanpa lock di hot path)
+        self._capture_healthy = True
+        self._capture_last_success_time = time.time()
+        self._capture_last_error_log_time = 0.0
 
         # ---------------- Publisher ----------------
         self.publisher_ = self.create_publisher(String, self.publish_topic, 10)
 
-        capture_period = 1.0 / max(self.capture_rate_hz, 1e-3)
-        self.capture_timer = self.create_timer(capture_period, self.capture_callback)
+        # Preview timer (ROS timer, main thread, max 30 FPS)
+        self.preview_timer = self.create_timer(
+            1.0 / self._preview_fps, self._preview_timer_callback
+        )
 
-        # Timer preview TERPISAH, berjalan di main thread -- lihat catatan
-        # platform di docstring modul soal kenapa cv2.imshow tidak boleh
-        # dipanggil langsung dari worker thread.
-        self.preview_timer = self.create_timer(1.0 / 15.0, self._preview_timer_callback)
+        # Worker threads (3 paralel di ARM, 1 di non-ARM)
+        self._worker_threads: list[threading.Thread] = []
+        for i in range(len(self._model_core_masks)):
+            t = threading.Thread(
+                target=self._inference_worker,
+                args=(i,),
+                daemon=True,
+                name=f"inference-core-{i}",
+            )
+            t.start()
+            self._worker_threads.append(t)
+            self.get_logger().info(f"Worker thread core {i} dimulai.")
 
+        # Capture di thread sendiri supaya cv2.imshow() di main thread tidak
+        # memblokir capture frame kamera.
+        self._capture_thread = threading.Thread(
+            target=self._capture_loop, daemon=True, name="camera-capture"
+        )
+        self._capture_thread.start()
+
+        self._capture_health_timer = self.create_timer(
+            1.0, self._capture_health_callback
+        )
+
+        core_desc = "3-core NPU parallel (core 0,1,2)" if len(self._model_core_masks) == 3 else "single-worker"
         self.get_logger().info(
             f"vision_avoidance_node siap. Publish ke '{self.publish_topic}'. "
-            f"Capture @ {self.capture_rate_hz} Hz (worker thread terpisah "
-            f"untuk inferensi). Model ready: {self._models_ready}."
+            f"Capture @ {self.capture_rate_hz} Hz | {core_desc} | "
+            f"Model ready: {self._models_ready}."
         )
 
     # ------------------------------------------------------------------
@@ -297,6 +353,7 @@ class VisionAvoidanceNode(Node):
         self.declare_parameter("frame_height", 480)
         self.declare_parameter("publish_topic", "/quadruped/cmd_vision")
         self.declare_parameter("capture_rate_hz", 15.0)
+        self.declare_parameter("max_inference_result_age_seconds", 0.5)
         self.declare_parameter("frame_buffer_size", 2)
 
         self.declare_parameter("model_path", "")
@@ -311,77 +368,363 @@ class VisionAvoidanceNode(Node):
 
         self.declare_parameter("debug_view", False)
         self.declare_parameter("telemetry_enabled", False)
+        self.declare_parameter("debug_capture_dir", "captures")
         self.declare_parameter("diagnostics_log_every_n", 30)
         self.declare_parameter("command_stability_frames", 3)
         self.declare_parameter("obstacle_confirmation_frames", 3)
         self.declare_parameter("obstacle_hold_seconds", 0.30)
 
+        self.declare_parameter("portal_class_name", "Portal")
+        self.declare_parameter("portal_stop_area_ratio", 0.12)
+        self.declare_parameter("portal_verification_frames", 5)
+        self.declare_parameter("portal_duck_frames", 10)
+        self.declare_parameter("portal_verification_confidence", 0.70)
+
     @staticmethod
-    def _load_yaml_config(path: str) -> dict:
+    def _validate_ros_parameters(get_parameter) -> None:
+        integer_ranges = {
+            "camera_index": 0,
+            "frame_width": 1,
+            "frame_height": 1,
+            "frame_buffer_size": 1,
+            "diagnostics_log_every_n": 0,
+            "command_stability_frames": 1,
+            "obstacle_confirmation_frames": 1,
+            "portal_verification_frames": 1,
+            "portal_duck_frames": 1,
+        }
+        for name, minimum in integer_ranges.items():
+            value = get_parameter(name).value
+            if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+                raise ValueError(f"Parameter '{name}' harus integer >= {minimum}")
+
+        numeric_ranges = {
+            "capture_rate_hz": (0.0, None),
+            "max_inference_result_age_seconds": (0.0, None),
+            "obstacle_hold_seconds": (0.0, None),
+            "near_threshold_duck": (0.0, 1.0),
+            "near_threshold_turn": (0.0, 1.0),
+            "near_threshold_stop": (0.0, 1.0),
+            "center_zone_min": (0.0, 1.0),
+            "center_zone_max": (0.0, 1.0),
+            "top_zone_max": (0.0, 1.0),
+            "portal_stop_area_ratio": (0.0, 1.0),
+            "portal_verification_confidence": (0.0, 1.0),
+        }
+        for name, (minimum, maximum) in numeric_ranges.items():
+            value = get_parameter(name).value
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"Parameter '{name}' harus berupa angka finite")
+            try:
+                is_finite = math.isfinite(value)
+            except OverflowError:
+                is_finite = False
+            if (
+                not is_finite
+                or value < minimum
+                or (maximum is not None and value > maximum)
+            ):
+                bounds = f"[{minimum}, {maximum}]" if maximum is not None else f">= {minimum}"
+                raise ValueError(f"Parameter '{name}' harus angka finite dalam {bounds}")
+
+        if get_parameter("center_zone_min").value >= get_parameter("center_zone_max").value:
+            raise ValueError("Parameter 'center_zone_min' harus lebih kecil dari 'center_zone_max'")
+        for name in ("capture_rate_hz", "max_inference_result_age_seconds"):
+            if get_parameter(name).value <= 0.0:
+                raise ValueError(f"Parameter '{name}' harus lebih besar dari 0")
+
+        for name in (
+            "model_path",
+            "class_mapping_path",
+            "publish_topic",
+            "debug_capture_dir",
+            "portal_class_name",
+        ):
+            value = get_parameter(name).value
+            if not isinstance(value, str):
+                raise ValueError(f"Parameter '{name}' harus berupa string")
+            if name in ("publish_topic", "portal_class_name") and not value.strip():
+                raise ValueError(f"Parameter '{name}' tidak boleh kosong")
+
+        for name in ("debug_view", "telemetry_enabled"):
+            if not isinstance(get_parameter(name).value, bool):
+                raise ValueError(f"Parameter '{name}' harus boolean")
+
+    @staticmethod
+    def _load_yaml_config(path: str) -> dict[str, Any]:
         if not os.path.isfile(path):
-            return {}
-        with open(path, "r") as f:
-            return yaml.safe_load(f) or {}
+            raise FileNotFoundError(f"File konfigurasi YAML tidak ditemukan: {path}")
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                config = yaml.safe_load(f)
+        except (OSError, yaml.YAMLError) as exc:
+            raise ValueError(f"Gagal membaca konfigurasi YAML '{path}': {exc}") from exc
+        if not isinstance(config, dict):
+            raise ValueError(f"Root konfigurasi YAML '{path}' harus berupa mapping")
+        return config
+
+    @staticmethod
+    def _validate_yaml_config(
+        config: dict[str, Any], config_path: str, frame_height: int
+    ) -> None:
+        def fail(field: str, requirement: str) -> None:
+            raise ValueError(f"Konfigurasi '{config_path}': '{field}' {requirement}")
+
+        def require_number(
+            field: str,
+            value: Any,
+            minimum: float,
+            maximum: float | None = None,
+            *,
+            minimum_exclusive: bool = False,
+        ) -> float:
+            valid_type = isinstance(value, (int, float)) and not isinstance(value, bool)
+            if not valid_type:
+                fail(field, "harus berupa angka finite")
+            try:
+                numeric_value = float(value)
+            except (OverflowError, ValueError):
+                fail(field, "harus berupa angka finite")
+            if not math.isfinite(numeric_value):
+                fail(field, "harus berupa angka finite")
+            if numeric_value < minimum or (minimum_exclusive and numeric_value == minimum):
+                fail(field, f"harus {'>' if minimum_exclusive else '>='} {minimum}")
+            if maximum is not None and numeric_value > maximum:
+                fail(field, f"harus <= {maximum}")
+            return numeric_value
+
+        class_names = config.get("class_names")
+        if (
+            not isinstance(class_names, list)
+            or not class_names
+            or any(not isinstance(name, str) or not name.strip() for name in class_names)
+        ):
+            fail("class_names", "harus berupa list nama kelas string yang tidak kosong")
+        if len(set(class_names)) != len(class_names):
+            fail("class_names", "tidak boleh berisi nama kelas duplikat")
+
+        class_mapping = config.get("class_mapping", {})
+        if not isinstance(class_mapping, dict):
+            fail("class_mapping", "harus berupa mapping nama kelas ke tipe obstacle")
+        for class_name, obstacle_type in class_mapping.items():
+            if class_name not in class_names:
+                fail("class_mapping", f"memuat kelas '{class_name}' yang tidak ada di class_names")
+            if not isinstance(obstacle_type, str) or obstacle_type.lower() not in ("vertical", "horizontal"):
+                fail(f"class_mapping.{class_name}", "harus bernilai 'vertical' atau 'horizontal'")
+
+        ground_classes = config.get("ground_contact_classes", [])
+        if not isinstance(ground_classes, list) or any(
+            not isinstance(name, str) or name not in class_names for name in ground_classes
+        ):
+            fail("ground_contact_classes", "harus berupa list nama kelas yang terdaftar")
+
+        require_number("confidence_threshold", config.get("confidence_threshold", 0.5), 0.0, 1.0)
+        require_number("nms_iou_threshold", config.get("nms_iou_threshold", 0.45), 0.0, 1.0)
+        require_number("nms_center_distance", config.get("nms_center_distance", 20), 0.0)
+        require_number("min_box_area", config.get("min_box_area", 900), 0.0, minimum_exclusive=True)
+        require_number("max_box_area_ratio", config.get("max_box_area_ratio", 0.6), 0.0, 1.0, minimum_exclusive=True)
+        require_number("vertical_aspect_ratio", config.get("vertical_aspect_ratio", 1.4), 0.0, minimum_exclusive=True)
+        require_number("horizontal_aspect_ratio", config.get("horizontal_aspect_ratio", 1.4), 0.0, minimum_exclusive=True)
+
+        model_input_size = config.get("model_input_size", 640)
+        if isinstance(model_input_size, bool) or not isinstance(model_input_size, int) or model_input_size <= 0:
+            fail("model_input_size", "harus integer positif")
+
+        distance = config.get("distance", {})
+        if not isinstance(distance, dict):
+            fail("distance", "harus berupa mapping")
+        use_distance_based = distance.get("use_distance_based", False)
+        if not isinstance(use_distance_based, bool):
+            fail("distance.use_distance_based", "harus boolean")
+
+        geometry_fields = (
+            "camera_height",
+            "camera_tilt_deg",
+            "focal_length_y",
+            "principal_point_y",
+        )
+        if use_distance_based:
+            missing = [field for field in geometry_fields if field not in distance]
+            if missing:
+                fail("distance", f"kurang parameter wajib: {', '.join(missing)}")
+
+        for field in geometry_fields:
+            if field not in distance:
+                continue
+            value = require_number(f"distance.{field}", distance[field], 0.0)
+            if field in ("camera_height", "focal_length_y") and value <= 0.0:
+                fail(f"distance.{field}", "harus > 0")
+            if field == "camera_tilt_deg" and value >= 90.0:
+                fail("distance.camera_tilt_deg", "harus < 90 derajat")
+            if field == "principal_point_y" and value > frame_height:
+                fail("distance.principal_point_y", f"tidak boleh melebihi frame_height ({frame_height})")
+
+        for field in ("near_distance_stop_m", "near_distance_turn_m", "near_distance_duck_m"):
+            if field in distance:
+                require_number(f"distance.{field}", distance[field], 0.0, minimum_exclusive=True)
 
     @staticmethod
     def _has_local_display() -> bool:
-        import platform
         if platform.system() == "Windows":
             return True
         return bool(os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY"))
 
-    def _warm_up_model(self) -> None:
-        """1x inferensi dummy supaya cold-start latency terjadi saat startup, bukan saat operasi."""
-        if self._model is None:
+    def _apply_camera_controls(self) -> None:
+        """Cegah kamera (mis. Logitech C615) turun ke 15 FPS saat auto-exposure."""
+        device = f"/dev/video{self.camera_index}"
+        try:
+            result = subprocess.run(
+                ["v4l2-ctl", "-d", device, "--set-ctrl=exposure_auto_priority=0"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+                check=False,
+            )
+            if result.returncode != 0:
+                self.get_logger().warn(
+                    f"Gagal set exposure_auto_priority=0 di {device}; "
+                    "kamera bisa turun ke 15 FPS saat cahaya redup."
+                )
+        except Exception as exc:
+            self.get_logger().warn(f"v4l2-ctl tidak tersedia/gagal ({exc}).")
+
+    def _schedule_camera_retry(self) -> float:
+        """Catat satu kegagalan kamera dan hitung backoff berikutnya."""
+        self._camera_retry_count += 1
+        delay = min(self._camera_backoff_s, self._camera_max_backoff_s)
+        self._camera_backoff_s = min(
+            self._camera_backoff_s * 2.0, self._camera_max_backoff_s
+        )
+        self._camera_next_retry_time = time.time() + delay
+        return delay
+
+    def _open_camera(self) -> bool:
+        """Buka kamera V4L2 + YUYV, dengan fallback default backend bila gagal."""
+        if self.cap is not None:
+            try:
+                self.cap.release()
+            except Exception:
+                pass
+        self._apply_camera_controls()
+        # Urutan penting untuk C615: FOURCC dulu, FPS terakhir; BUFFERSIZE=2
+        # mencegah driver turun ke 15 FPS.
+        cap = None
+        try:
+            cap = cv2.VideoCapture(self.camera_index, cv2.CAP_V4L2)
+            if not cap.isOpened():
+                cap.release()
+                cap = cv2.VideoCapture(self.camera_index)
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"YUYV"))
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.frame_width)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.frame_height)
+            cap.set(cv2.CAP_PROP_FPS, self.capture_rate_hz)
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 2)
+        except Exception as exc:
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+            self.cap = None
+            delay = self._schedule_camera_retry()
+            self.get_logger().error(
+                f"Gagal membuka kamera index {self.camera_index} ({exc}); "
+                f"retry dalam {delay:.1f} detik."
+            )
+            return False
+
+        self.cap = cap
+        if not cap.isOpened():
+            delay = self._schedule_camera_retry()
+            self.get_logger().error(
+                f"Tidak bisa membuka kamera index {self.camera_index} "
+                f"(percobaan {self._camera_retry_count}); "
+                f"retry dalam {delay:.1f} detik."
+            )
+            return False
+
+        self._camera_retry_count = 0
+        self._camera_read_failures = 0
+        self._camera_backoff_s = 1.0
+        self._camera_next_retry_time = time.time() + self._camera_reopen_cooldown_s
+        aw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        ah = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        afps = cap.get(cv2.CAP_PROP_FPS)
+        self.get_logger().info(
+            f"Camera verified: {aw}x{ah} @ {afps:.1f} FPS "
+            f"(target {self.capture_rate_hz:.1f})"
+        )
+        return True
+
+    def _warm_up_models(self, models: list[CvModel] | None = None) -> None:
+        models = self._models if models is None else models
+        if not models:
             return
         try:
             dummy_frame = np.zeros((self.frame_height, self.frame_width, 3), dtype=np.uint8)
             input_tensor, _, _, _ = prepare_yolo_input(dummy_frame, self.model_input_size)
-            data_format = self._model.preferred_data_format
+            data_format = models[0].preferred_data_format
             if data_format == "nchw":
                 input_tensor = input_tensor.astype(np.float32) / 255.0
                 input_tensor = np.transpose(input_tensor, (0, 3, 1, 2))
-            t0 = time.perf_counter()
-            self._model.infer(inputs=[input_tensor], data_format=data_format)
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            self.get_logger().info(f"Model warm-up selesai ({elapsed_ms:.1f} ms).")
+            for i, m in enumerate(models):
+                t0 = time.perf_counter()
+                m.infer(inputs=[input_tensor], data_format=data_format)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self.get_logger().info(f"Warm-up model core {i} selesai ({elapsed_ms:.1f} ms).")
         except Exception:
-            self.get_logger().warn(
-                "Model warm-up gagal (dilewati, tidak fatal -- cold-start "
-                "latency mungkin muncul di inferensi pertama).",
-                exc_info=True,
-            )
+            self.get_logger().warn("Model warm-up gagal (dilewati, tidak fatal).")
 
     def _reload_model(self, new_model_path: str) -> bool:
-        """Coba reload model dari path baru. Digunakan untuk recovery otomatis."""
         self.get_logger().info(f"Mencoba reload model dari: {new_model_path}")
+        replacement_models: list[CvModel] = []
         try:
-            # Release model lama jika ada
-            if self._model is not None:
-                self._model.release()
+            for i, core_mask in enumerate(self._model_core_masks):
+                m = CvModel(new_model_path, self.get_logger(), core_mask=core_mask)
+                try:
+                    m.initialize()
+                except Exception:
+                    m.release()
+                    raise
+                replacement_models.append(m)
+                self.get_logger().info(f"Model core {i} (mask={core_mask}) reload OK.")
+            self._warm_up_models(replacement_models)
 
-            # Load model baru
-            new_model = CvModel(new_model_path, self.get_logger())
-            new_model.initialize()
+            if not getattr(self, "_running", True):
+                for m in replacement_models:
+                    m.release()
+                return False
 
-            # Replace model
-            self._model = new_model
-            self._models_ready = True
-
-            # Warm-up model baru
-            self._warm_up_model()
+            acquired_locks = []
+            try:
+                for model_lock in self._model_locks:
+                    model_lock.acquire()
+                    acquired_locks.append(model_lock)
+                if not getattr(self, "_running", True):
+                    for m in replacement_models:
+                        m.release()
+                    replacement_models = []
+                    return False
+                old_models = self._models
+                self._models = replacement_models
+                self._models_ready = True
+                replacement_models = []
+                for old_model in old_models:
+                    old_model.release()
+            finally:
+                for model_lock in reversed(acquired_locks):
+                    model_lock.release()
 
             self.get_logger().info(f"Model berhasil reload dari: {new_model_path}")
-            self._consecutive_errors = 0  # Reset error counter setelah reload berhasil
             return True
-
         except Exception as e:
-            self.get_logger().error(f"Gagal reload model dari {new_model_path}: {e}", exc_info=True)
+            for m in replacement_models:
+                m.release()
+            self.get_logger().error(f"Gagal reload model dari {new_model_path}: {e}")
             return False
 
     def _model_retry_loop(self) -> None:
-        """Background thread: coba reload model setiap 30 detik jika belum ready."""
-        while self._model_retry_running:
+        while self._model_retry_running and not self._model_retry_stop.is_set():
             if not self._models_ready:
                 try:
                     model_path = self.get_parameter("model_path").value
@@ -390,107 +733,192 @@ class VisionAvoidanceNode(Node):
                         self._reload_model(model_path)
                 except Exception as e:
                     self.get_logger().error(f"Error saat retry load model: {e}")
-            time.sleep(30.0)
+            if self._model_retry_stop.wait(30.0):
+                break
 
     # ------------------------------------------------------------------
-    # CAPTURE (main thread, timer, CEPAT -- tidak pernah menunggu inferensi)
+    # CAPTURE (thread sendiri, supaya tidak diblokir preview GUI)
     # ------------------------------------------------------------------
-    def capture_callback(self) -> None:
-        # Camera retry mechanism: coba reopen jika kamera tidak terbuka
-        if not self.cap.isOpened():
-            current_time = time.time()
-            if (current_time - self._camera_last_fail_time) > CIRCUIT_BREAKER_RESET_INTERVAL_S:
-                if self._camera_retry_count < self._max_camera_retries:
-                    self._camera_retry_count += 1
-                    self._camera_last_fail_time = current_time
-                    self.get_logger().warn(
-                        f"Camera tidak terbuka, attempt retry {self._camera_retry_count}/{self._max_camera_retries}"
-                    )
-                    self.cap.open(self.camera_index)
-                else:
-                    self.get_logger().error("Camera permanently unavailable. Tidak dapat membuka kamera setelah beberapa retry.")
-                    self._camera_last_fail_time = current_time
-            return
-
-        ok, frame = self.cap.read()
-        if not ok or frame is None:
-            self.get_logger().warn("Gagal membaca frame dari webcam.")
-            return
-
-        if len(self._frame_buffer) >= self._frame_buffer.maxlen:
-            self._frame_buffer.popleft()
-            self._stats["dropped"] += 1
-        self._frame_buffer.append(frame)
-
-    # ------------------------------------------------------------------
-    # WORKER (thread terpisah, LOOP TERUS -- secepat inferensi sanggup)
-    # ------------------------------------------------------------------
-    def _worker_loop(self) -> None:
+    def _capture_loop(self) -> None:
+        period = 1.0 / max(self.capture_rate_hz, 1e-3)
+        next_time = time.perf_counter()
         while self._running:
-            if not self._frame_buffer:
-                time.sleep(0.001)
-                continue
-
             try:
-                frame = self._frame_buffer.popleft()
-            except IndexError:
-                continue
-
-            frame_start = time.perf_counter()
-            input_bytes = int(frame.nbytes)
-
-            # Reset error counter setiap CIRCUIT_BREAKER_RESET_INTERVAL_S detik
-            current_time = time.time()
-            if current_time - self._last_error_reset_time > CIRCUIT_BREAKER_RESET_INTERVAL_S:
-                self._consecutive_errors = 0
-                self._last_error_reset_time = current_time
-
-            if not self._models_ready or self._model is None:
-                if self._popup_preview_enabled:
-                    with self._preview_lock:
-                        self._latest_preview_frame = frame
-                self._record_telemetry(frame_start, input_bytes, input_bytes, None)
-                continue
-
-            try:
-                raw_obstacles, parse_stats, detections_count = self._process_frame(frame)
-            except Exception as e:
-                self._consecutive_errors += 1
-                self.get_logger().error(
-                    f"Error saat memproses frame di worker thread (error #{self._consecutive_errors}): {e}",
-                    exc_info=True
-                )
-                # Circuit breaker: log critical jika error terlalu sering lalu reset system
-                if self._consecutive_errors >= CIRCUIT_BREAKER_ERROR_THRESHOLD:
-                    self.get_logger().fatal(
-                        f"Circuit breaker triggered: {self._consecutive_errors} errors dalam "
-                        f"{CIRCUIT_BREAKER_RESET_INTERVAL_S} detik. Periksa log detail."
+                self._capture_once()
+            except Exception as exc:
+                self._capture_healthy = False
+                now = time.time()
+                if (now - self._capture_last_error_log_time) >= self._camera_warn_interval_s:
+                    self.get_logger().error(
+                        f"Capture loop error (thread tetap hidup): {exc}"
                     )
-                    # Reset counter dan coba reload model sebagai upaya recovery
-                    self._consecutive_errors = 0
-                    try:
-                        model_path = self.get_parameter("model_path").value
-                        if model_path:
-                            self._reload_model(model_path)
-                    except Exception as reload_exc:
-                        self.get_logger().error(f"Gagal reload model setelah circuit breaker: {reload_exc}")
+                    self._capture_last_error_log_time = now
+                time.sleep(0.05)
+                next_time = time.perf_counter()
                 continue
 
-            # Deteksi hanya menjadi dasar command normal setelah konsisten
-            # beberapa frame. Namun tiang yang sangat dekat tetap langsung
-            # memicu mundur dari deteksi mentah demi keselamatan.
-            tracked_obstacles = self._obstacle_tracker.update(raw_obstacles)
-            candidate_command = (
-                "mundur"
-                if emergency_stop_required(raw_obstacles, self.thresholds)
-                else decide_command(tracked_obstacles, self.thresholds)
+            if self.capture_rate_hz < 29.0:
+                next_time += period
+                delay = next_time - time.perf_counter()
+                if delay > 0:
+                    time.sleep(delay)
+                elif delay < -period:
+                    next_time = time.perf_counter()
+
+    def _capture_once(self) -> None:
+        now = time.time()
+        if self.cap is None or not self.cap.isOpened():
+            self._capture_healthy = False
+            if now >= self._camera_next_retry_time:
+                self.get_logger().warn(
+                    "Kamera tidak terbuka; mencoba reopen "
+                    f"(percobaan {self._camera_retry_count + 1})."
+                )
+                self._open_camera()
+            if self.cap is None or not self.cap.isOpened():
+                time.sleep(0.02)
+                return
+            now = time.time()
+
+        read_error = ""
+        try:
+            ok, frame = self.cap.read()
+        except Exception as exc:
+            ok, frame = False, None
+            read_error = str(exc)[:120]
+
+        if not ok or frame is None:
+            now = time.time()
+            self._camera_read_failures += 1
+            self._capture_healthy = False
+            reason = f" ({read_error})" if read_error else ""
+            self._log_camera_warning(
+                now,
+                "Gagal membaca frame dari webcam "
+                f"({self._camera_read_failures}/{self._camera_read_fail_threshold})"
+                f"{reason}.",
             )
+            if (
+                self._camera_read_failures >= self._camera_read_fail_threshold
+                and now >= self._camera_next_retry_time
+            ):
+                self.get_logger().warn(
+                    f"Kamera gagal membaca {self._camera_read_failures} frame "
+                    "berturut-turut; mencoba reopen."
+                )
+                self._camera_read_failures = 0
+                self._open_camera()
+            return
+
+        self._capture_healthy = True
+        self._capture_last_success_time = now
+        self._camera_read_failures = 0
+        self._camera_retry_count = 0
+        self._camera_next_retry_time = 0.0
+
+        self._next_frame_id += 1
+        frame_item = (self._next_frame_id, time.perf_counter(), frame)
+        with self._frame_buffer_lock:
+            dropped_frame = len(self._frame_buffer) >= self._frame_buffer.maxlen
+            if dropped_frame:
+                self._frame_buffer.popleft()
+            self._frame_buffer.append(frame_item)
+        if dropped_frame:
+            self._increment_stat("dropped")
+
+        if not self._models_ready and self._popup_preview_enabled:
+            with self._preview_lock:
+                self._latest_preview_frame = frame
+
+        self._process_latest_result()
+
+    def _log_camera_warning(self, now: float, message: str) -> None:
+        if (now - self._camera_last_warn_time) >= self._camera_warn_interval_s:
+            self.get_logger().warn(message)
+            self._camera_last_warn_time = now
+
+    def _capture_health_callback(self) -> None:
+        """Watchdog 1 Hz: deteksi thread mati atau frame yang berhenti mengalir."""
+        if not self._running:
+            return
+        now = time.time()
+        thread = getattr(self, "_capture_thread", None)
+        if thread is not None and not thread.is_alive():
+            if (now - self._capture_last_error_log_time) >= self._camera_warn_interval_s:
+                self.get_logger().error(
+                    "Capture thread berhenti; tidak ada frame baru. "
+                    "Restart node diperlukan."
+                )
+                self._capture_last_error_log_time = now
+            return
+
+        stale_s = now - self._capture_last_success_time
+        if stale_s >= 3.0:
+            if (now - self._capture_last_error_log_time) >= self._camera_warn_interval_s:
+                self.get_logger().warn(
+                    f"Tidak ada frame sukses selama {stale_s:.1f} detik "
+                    f"(capture_healthy={self._capture_healthy})."
+                )
+                self._capture_last_error_log_time = now
+
+    def _process_latest_result(self) -> None:
+        with self._result_lock:
+            result = self._latest_result
+            self._latest_result = None
+
+        if result is None:
+            return
+
+        result_age = time.perf_counter() - result.captured_at
+        if result_age > self.max_inference_result_age_seconds:
+            self._increment_stat("stale_results")
+            now = time.time()
+            if now - self._last_stale_result_log_time >= self._camera_warn_interval_s:
+                self.get_logger().warn(
+                    f"Hasil inferensi frame {result.frame_id} kedaluwarsa "
+                    f"({result_age:.3f}s > "
+                    f"{self.max_inference_result_age_seconds:.3f}s), dibuang."
+                )
+                self._last_stale_result_log_time = now
+            return
+
+        raw_obstacles = result.obstacles
+        parse_stats = result.parse_stats
+        detections_count = result.detections_count
+        if raw_obstacles is None or parse_stats is None:
+            return
+
+        try:
+            tracked_obstacles = self._obstacle_tracker.update(raw_obstacles)
+
+            if emergency_stop_required(raw_obstacles, self.thresholds):
+                candidate_command = "mundur"
+                self._portal_state_machine.reset()
+            else:
+                portal_decision = self._portal_state_machine.update(
+                    tracked_obstacles,
+                    self.thresholds,
+                )
+                portal_active = (
+                    portal_decision.state.value != "approach"
+                    or portal_decision.command != "maju"
+                )
+                candidate_command = (
+                    portal_decision.command
+                    if portal_active
+                    else decide_command(tracked_obstacles, self.thresholds)
+                )
+
             command = self._command_stabilizer.update(candidate_command)
+
+            if not self._running or not rclpy.ok():
+                return
 
             msg = String()
             msg.data = command
             self.publisher_.publish(msg)
-            self._stats["processed"] += 1
+            command_payload_bytes = len(msg.data.encode("utf-8"))
+            self._increment_stat("processed")
 
             if command != self._last_command:
                 self.get_logger().info(f"Perintah: {command}")
@@ -498,9 +926,17 @@ class VisionAvoidanceNode(Node):
 
             self._log_diagnostics(parse_stats, len(raw_obstacles))
 
+            self._fps_counter += 1
+            now_perf = time.perf_counter()
+            elapsed = now_perf - self._fps_start_time
+            if elapsed >= 1.0:
+                self._current_fps = self._fps_counter / elapsed
+                self._fps_counter = 0
+                self._fps_start_time = now_perf
+
             if self._popup_preview_enabled:
                 vis = self._draw_debug(
-                    frame,
+                    result.frame,
                     raw_obstacles,
                     command,
                     candidate_command,
@@ -509,19 +945,78 @@ class VisionAvoidanceNode(Node):
                 with self._preview_lock:
                     self._latest_preview_frame = vis
 
-            self._record_telemetry(frame_start, input_bytes, input_bytes, detections_count)
+            self._record_telemetry(
+                result.inference_started_at,
+                result.input_bytes,
+                command_payload_bytes,
+                detections_count,
+            )
+
+        except Exception as e:
+            self.get_logger().error(f"Error decision logic: {e}")
+
+    def _increment_stat(self, name: str) -> None:
+        with self._result_lock:
+            self._stats[name] += 1
+
+    def _store_inference_result(self, result: InferenceResult) -> None:
+        with self._result_lock:
+            if result.frame_id <= self._highest_result_frame_id:
+                self._stats["out_of_order_results"] += 1
+                return
+
+            self._highest_result_frame_id = result.frame_id
+            if self._latest_result is not None:
+                self._stats["superseded_results"] += 1
+            self._latest_result = result
 
     # ------------------------------------------------------------------
-    def _process_frame(self, frame: np.ndarray):
+    # INFERENCE WORKERS (3 threads paralel di ARM, 1 di non-ARM)
+    # ------------------------------------------------------------------
+    def _inference_worker(self, worker_id: int) -> None:
+        """Thread inference: ambil frame dari deque, inferensi NPU, taruh ke latest_result."""
+        while self._running:
+            with self._frame_buffer_lock:
+                frame_item = self._frame_buffer.popleft() if self._frame_buffer else None
+            if frame_item is None:
+                time.sleep(0.001)
+                continue
+            frame_id, captured_at, frame = frame_item
+
+            frame_start = time.perf_counter()
+            input_bytes = int(frame.nbytes)
+
+            try:
+                with self._model_locks[worker_id]:
+                    if not self._models_ready or worker_id >= len(self._models):
+                        continue
+                    model = self._models[worker_id]
+                    raw_obstacles, parse_stats, detections_count = self._process_frame(frame, model)
+                    result = InferenceResult(
+                        frame_id=frame_id,
+                        captured_at=captured_at,
+                        frame=frame,
+                        obstacles=raw_obstacles,
+                        parse_stats=parse_stats,
+                        inference_started_at=frame_start,
+                        input_bytes=input_bytes,
+                        detections_count=detections_count,
+                    )
+                self._store_inference_result(result)
+            except Exception as e:
+                self.get_logger().error(f"Worker {worker_id} error: {e}")
+
+    # ------------------------------------------------------------------
+    def _process_frame(self, frame: np.ndarray, model: CvModel):
         frame_height, frame_width = frame.shape[:2]
 
         input_tensor, scale, pad_w, pad_h = prepare_yolo_input(frame, self.model_input_size)
-        data_format = self._model.preferred_data_format
+        data_format = model.preferred_data_format
         if data_format == "nchw":
             input_tensor = input_tensor.astype(np.float32) / 255.0
             input_tensor = np.transpose(input_tensor, (0, 3, 1, 2))
 
-        outputs = self._model.infer(inputs=[input_tensor], data_format=data_format)
+        outputs = model.infer(inputs=[input_tensor], data_format=data_format)
 
         detections, parse_stats = parse_yolo_output_with_stats(
             outputs[0], scale, pad_w, pad_h, frame_width, frame_height,
@@ -558,17 +1053,11 @@ class VisionAvoidanceNode(Node):
         obstacles = []
         for det in valid_detections:
             x, y, w, h = det["box"]
-            
-            # --- Bounding box validation (clamping ke frame bounds) ---
             x = max(0, min(x, frame_width - 1))
             y = max(0, min(y, frame_height - 1))
             w = max(1, min(w, frame_width - x))
             h = max(1, min(h, frame_height - y))
 
-            # Estimasi jarak ground-plane hanya untuk bbox yang sisi bawahnya
-            # benar-benar menyentuh lantai: VERTICAL, atau kelas eksplisit
-            # seperti portal yang memiliki kaki. Palang melayang tidak boleh
-            # diproyeksikan ke lantai.
             distance_m = None
             if (
                 self.distance_enabled
@@ -624,6 +1113,28 @@ class VisionAvoidanceNode(Node):
             self._telemetry_writer.write_sample(sample)
 
     # ------------------------------------------------------------------
+    @staticmethod
+    def _blend_panel(
+        vis: np.ndarray,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        bg_color: tuple[int, int, int] = (20, 24, 30),
+        border_color: tuple[int, int, int] = (75, 85, 100),
+        alpha: float = 0.72,
+    ) -> None:
+        h, w = vis.shape[:2]
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(w, x2), min(h, y2)
+        if x2 <= x1 or y2 <= y1:
+            return
+        roi = vis[y1:y2, x1:x2]
+        overlay = np.empty_like(roi)
+        overlay[:] = bg_color
+        cv2.addWeighted(overlay, alpha, roi, 1.0 - alpha, 0.0, dst=roi)
+        cv2.rectangle(vis, (x1, y1), (x2 - 1, y2 - 1), border_color, 1)
+
     def _draw_debug(
         self,
         frame: np.ndarray,
@@ -633,44 +1144,84 @@ class VisionAvoidanceNode(Node):
         tracked_count: int,
     ) -> np.ndarray:
         vis = frame.copy()
-        color_map = {
-            ObstacleType.VERTICAL: (0, 0, 255),
-            ObstacleType.HORIZONTAL: (255, 0, 0),
-            ObstacleType.UNKNOWN: (0, 255, 255),
+        frame_h, frame_w = vis.shape[:2]
+        font = cv2.FONT_HERSHEY_SIMPLEX
+
+        box_colors = {
+            ObstacleType.VERTICAL: (60, 76, 231),
+            ObstacleType.HORIZONTAL: (235, 140, 40),
+            ObstacleType.UNKNOWN: (0, 215, 255),
         }
         for obs in obstacles:
             x, y, w, h = obs.bbox
-            color = color_map[obs.obstacle_type]
+            color = box_colors[obs.obstacle_type]
             cv2.rectangle(vis, (x, y), (x + w, y + h), color, 2)
-            label = f"{obs.class_name} [{obs.obstacle_type.value}] {obs.confidence:.2f}"
-            if obs.distance_m is not None:
-                label += f" ground={obs.distance_m:.2f}m y={y + h}"
-            elif obs.has_ground_reference:
-                label += f" ground=calibrate y={y + h}"
-            cv2.putText(vis, label, (x, max(y - 5, 10)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
 
-        cv2.putText(vis, f"CMD: {command}", (10, 25),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2, cv2.LINE_AA)
-        if candidate_command != command:
-            cv2.putText(
-                vis, f"candidate: {candidate_command}", (10, 75),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1, cv2.LINE_AA
+            metric = (
+                f"{obs.distance_m:.2f}m"
+                if obs.distance_m is not None
+                else f"{obs.area_ratio * 100:.1f}%"
             )
-        cv2.putText(
-            vis, f"proc={self._stats['processed']} drop={self._stats['dropped']}",
-            (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1, cv2.LINE_AA
-        )
-        cv2.putText(
-            vis,
-            f"detected={len(obstacles)} tracked={tracked_count}",
-            (10, 95),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.5,
-            (200, 200, 200),
-            1,
-            cv2.LINE_AA,
-        )
+            label = f"{obs.class_name} {obs.confidence:.2f} | {metric}"
+            (tw, th), baseline = cv2.getTextSize(label, font, 0.48, 1)
+            pad_x, pad_y = 6, 4
+            pill_w = tw + pad_x * 2
+            pill_h = th + baseline + pad_y * 2
+
+            px1 = max(0, min(x, frame_w - pill_w))
+            py1 = y - pill_h if y >= pill_h else y
+            py1 = max(0, min(py1, frame_h - pill_h))
+            cv2.rectangle(vis, (px1, py1), (px1 + pill_w, py1 + pill_h), color, -1)
+            cv2.putText(
+                vis,
+                label,
+                (px1 + pad_x, py1 + pad_y + th),
+                font,
+                0.48,
+                (255, 255, 255),
+                1,
+                cv2.LINE_AA,
+            )
+
+        # ---------------- Top-left status card ----------------
+        cmd_colors = {
+            "maju": (90, 225, 120),
+            "merunduk": (255, 195, 70),
+            "berhenti": (0, 200, 255),
+            "kiri": (0, 210, 255),
+            "kanan": (0, 210, 255),
+            "mundur": (75, 75, 255),
+        }
+        cmd_color = cmd_colors.get(command, (235, 235, 235))
+        cmd_text = f"CMD: {command.upper()}"
+        cand_text = f" -> {candidate_command}" if candidate_command != command else ""
+        line2_text = f"Detected: {len(obstacles)}   Tracked: {tracked_count}"
+        line3_text = f"Processed: {self._stats['processed']}   Drop: {self._stats['dropped']}"
+
+        (cw, _), _ = cv2.getTextSize(cmd_text, font, 0.68, 2)
+        (cdw, _), _ = cv2.getTextSize(cand_text, font, 0.48, 1) if cand_text else ((0, 0), 0)
+        (l2w, _), _ = cv2.getTextSize(line2_text, font, 0.46, 1)
+        (l3w, _), _ = cv2.getTextSize(line3_text, font, 0.46, 1)
+        panel_w = max(220, cw + cdw + 24, l2w + 24, l3w + 24)
+        panel_h = 84
+
+        self._blend_panel(vis, 10, 10, 10 + panel_w, 10 + panel_h)
+        cv2.putText(vis, cmd_text, (22, 36), font, 0.68, cmd_color, 2, cv2.LINE_AA)
+        if cand_text:
+            cv2.putText(vis, cand_text, (22 + cw, 35), font, 0.48, (0, 215, 255), 1, cv2.LINE_AA)
+        cv2.line(vis, (20, 45), (panel_w, 45), (60, 68, 82), 1)
+        cv2.putText(vis, line2_text, (22, 64), font, 0.46, (225, 230, 238), 1, cv2.LINE_AA)
+        cv2.putText(vis, line3_text, (22, 84), font, 0.46, (185, 195, 210), 1, cv2.LINE_AA)
+
+        # ---------------- Top-right FPS badge ----------------
+        fps_text = f"FPS {self._current_fps:4.1f}"
+        (fw, fh), _ = cv2.getTextSize(fps_text, font, 0.58, 2)
+        fps_w = fw + 22
+        fps_h = fh + 16
+        fx1 = max(10, frame_w - fps_w - 10)
+        self._blend_panel(vis, fx1, 10, fx1 + fps_w, 10 + fps_h)
+        cv2.putText(vis, fps_text, (fx1 + 11, 10 + 8 + fh), font, 0.58, (0, 235, 255), 2, cv2.LINE_AA)
+
         return vis
 
     def _preview_timer_callback(self) -> None:
@@ -683,6 +1234,45 @@ class VisionAvoidanceNode(Node):
             return
         self._show_popup_preview(vis)
 
+    def _save_debug_photo(self, image: np.ndarray) -> None:
+        os.makedirs(self._debug_capture_dir, exist_ok=True)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        path = os.path.join(self._debug_capture_dir, f"debug_photo_{timestamp}.jpg")
+        if cv2.imwrite(path, image):
+            self.get_logger().info(f"Foto debug disimpan: {path}")
+        else:
+            self.get_logger().error(f"Gagal menyimpan foto debug: {path}")
+
+    def _start_debug_recording(self, image: np.ndarray) -> None:
+        os.makedirs(self._debug_capture_dir, exist_ok=True)
+        height, width = image.shape[:2]
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        path = os.path.join(self._debug_capture_dir, f"debug_video_{timestamp}.avi")
+        writer = cv2.VideoWriter(
+            path,
+            cv2.VideoWriter_fourcc(*"MJPG"),
+            self._preview_fps,
+            (width, height),
+        )
+        if not writer.isOpened():
+            writer.release()
+            self.get_logger().error(f"Tidak bisa membuat video debug: {path}")
+            return
+
+        self._video_writer = writer
+        self._recording_path = path
+        self.get_logger().info(f"Mulai merekam video debug: {path}")
+
+    def _stop_debug_recording(self) -> None:
+        if self._video_writer is None:
+            return
+        writer = self._video_writer
+        path = self._recording_path
+        self._video_writer = None
+        self._recording_path = None
+        writer.release()
+        self.get_logger().info(f"Rekaman debug disimpan: {path}")
+
     def _show_popup_preview(self, image: np.ndarray) -> None:
         try:
             cv2.imshow(self._preview_window_name, image)
@@ -690,10 +1280,23 @@ class VisionAvoidanceNode(Node):
             key = cv2.waitKey(1) & 0xFF
             if key in (27, ord("q"), ord("Q")):
                 self.get_logger().info("Preview window ditutup oleh user (q/Esc).")
+                self._stop_debug_recording()
                 self._popup_preview_enabled = False
                 self._close_preview_window()
+                return
+            if key in (ord("s"), ord("S")):
+                self._save_debug_photo(image)
+            elif key in (ord("r"), ord("R")):
+                if self._video_writer is None:
+                    self._start_debug_recording(image)
+                else:
+                    self._stop_debug_recording()
+
+            if self._video_writer is not None:
+                self._video_writer.write(image)
         except Exception:
             self.get_logger().warn("Gagal render preview window, dinonaktifkan.")
+            self._stop_debug_recording()
             self._popup_preview_enabled = False
             self._close_preview_window()
 
@@ -709,39 +1312,92 @@ class VisionAvoidanceNode(Node):
 
     # ------------------------------------------------------------------
     def destroy_node(self) -> None:
+        if getattr(self, "_destroying", False):
+            return
+        self._destroying = True
+        try:
+            logger = self.get_logger()
+        except Exception:
+            logger = None
+        if logger is not None:
+            logger.info("Shutting down vision_avoidance_node...")
         self._running = False
+
         if hasattr(self, "_model_retry_running"):
             self._model_retry_running = False
-        if hasattr(self, "_worker_thread"):
-            self._worker_thread.join(timeout=5.0)
-            if self._worker_thread.is_alive():
-                self.get_logger().warn("Worker thread tidak berhenti dengan bersih (timeout).")
+        retry_stopped = True
+        if hasattr(self, "_model_retry_stop"):
+            self._model_retry_stop.set()
+        if hasattr(self, "_model_retry_thread"):
+            self._model_retry_thread.join(timeout=2.0)
+            retry_stopped = not self._model_retry_thread.is_alive()
+            if not retry_stopped and logger is not None:
+                logger.error("Model retry thread masih aktif; model tidak akan dilepas saat shutdown.")
 
-        if self.cap is not None and self.cap.isOpened():
-            self.cap.release()
-        if self._model is not None:
-            self._model.release()
-        if self._telemetry_writer is not None:
-            self._telemetry_writer.close()
-        self._close_preview_window()
+        capture_stopped = True
+        if hasattr(self, "_capture_thread"):
+            self._capture_thread.join(timeout=2.0)
+            capture_stopped = not self._capture_thread.is_alive()
+            if not capture_stopped and logger is not None:
+                logger.warn("Capture thread tidak berhenti dengan bersih.")
 
-        self.get_logger().info(
-            f"Statistik akhir - processed={self._stats['processed']}, "
-            f"dropped={self._stats['dropped']}"
-        )
-        super().destroy_node()
+        workers_stopped = True
+        for i, t in enumerate(getattr(self, "_worker_threads", [])):
+            t.join(timeout=2.0)
+            if t.is_alive():
+                workers_stopped = False
+                if logger is not None:
+                    logger.warn(f"Worker thread {i} tidak berhenti dengan bersih.")
+
+        cap = getattr(self, "cap", None)
+        if capture_stopped and cap is not None:
+            cap.release()
+        elif cap is not None and logger is not None:
+            logger.error("Kamera tidak dilepas karena capture thread masih aktif.")
+
+        models = getattr(self, "_models", [])
+        if retry_stopped and workers_stopped:
+            for m in models:
+                m.release()
+            models.clear()
+            self._models_ready = False
+        elif models and logger is not None:
+            logger.error("Model tidak dilepas karena masih mungkin sedang digunakan.")
+
+        self._stop_debug_recording()
+        telemetry_writer = getattr(self, "_telemetry_writer", None)
+        if telemetry_writer is not None:
+            telemetry_writer.close()
+        if hasattr(self, "_preview_window_opened"):
+            self._close_preview_window()
+
+        stats = getattr(self, "_stats", None)
+        if logger is not None and stats is not None:
+            logger.info(
+                f"Statistik akhir - processed={stats['processed']}, "
+                f"dropped_frames={stats['dropped']}, "
+                f"stale_results={stats['stale_results']}, "
+                f"superseded_results={stats['superseded_results']}, "
+                f"out_of_order_results={stats['out_of_order_results']}"
+            )
+        try:
+            super().destroy_node()
+        except Exception:
+            pass
 
 
 def main(args=None):
     rclpy.init(args=args)
-    node = VisionAvoidanceNode()
+    node = VisionAvoidanceNode.__new__(VisionAvoidanceNode)
     try:
+        VisionAvoidanceNode.__init__(node)
         rclpy.spin(node)
     except KeyboardInterrupt:
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":

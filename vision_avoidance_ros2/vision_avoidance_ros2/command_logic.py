@@ -19,6 +19,7 @@ diterapkan segera sebagai tindakan keselamatan.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
 
 from vision_avoidance_ros2.obstacle_classifier import Obstacle, ObstacleType
 
@@ -53,7 +54,7 @@ class CommandStabilizer:
         self._pending_count = 0
 
     def update(self, candidate: str) -> str:
-        if self._stable_command is None or candidate == "mundur":
+        if self._stable_command is None or candidate in ("mundur", "berhenti", "merunduk"):
             self._stable_command = candidate
             self._pending_command = None
             self._pending_count = 0
@@ -154,3 +155,126 @@ def decide_command(obstacles: list[Obstacle], thresholds: CommandThresholds) -> 
 
     # 4) Default -> maju
     return "maju"
+
+
+class PortalState(Enum):
+    APPROACH = "approach"
+    VERIFY = "verify"
+    DUCKING = "ducking"
+
+
+@dataclass(frozen=True)
+class PortalDecision:
+    state: PortalState
+    command: str
+    verified_frames: int = 0
+    confidence: float = 0.0
+
+
+class PortalStateMachine:
+    """State machine khusus obstacle portal/horizontal.
+
+    APPROACH  : maju sampai portal berada dalam jarak stop.
+    VERIFY    : berhenti dan menunggu deteksi portal konsisten + confidence cukup.
+    DUCKING   : kirim "merunduk" selama beberapa frame, lalu kembali APPROACH.
+    """
+
+    def __init__(
+        self,
+        *,
+        portal_class_name: str = "Portal",
+        stop_area_ratio: float = 0.12,
+        verification_frames: int = 5,
+        duck_frames: int = 20,
+        verification_confidence: float = 0.75,
+    ) -> None:
+        self.portal_class_name = portal_class_name.strip().lower()
+        self.stop_area_ratio = max(0.0, min(1.0, float(stop_area_ratio)))
+        self.verification_frames = max(1, int(verification_frames))
+        self.duck_frames = max(1, int(duck_frames))
+        self.verification_confidence = max(0.0, min(1.0, float(verification_confidence)))
+        self.state = PortalState.APPROACH
+        self.verified_frames = 0
+        self.duck_remaining = 0
+
+    def reset(self) -> None:
+        self.state = PortalState.APPROACH
+        self.verified_frames = 0
+        self.duck_remaining = 0
+
+    def _portal_near(
+        self,
+        portal: Obstacle,
+        thresholds: CommandThresholds,
+    ) -> bool:
+        if portal.distance_m is not None and thresholds.near_distance_duck_m is not None:
+            return portal.distance_m <= thresholds.near_distance_duck_m
+        return portal.area_ratio >= self.stop_area_ratio
+
+    def _find_portal(
+        self,
+        obstacles: list[Obstacle],
+        thresholds: CommandThresholds,
+    ) -> Obstacle | None:
+        candidates = [
+            obstacle
+            for obstacle in obstacles
+            if obstacle.obstacle_type == ObstacleType.HORIZONTAL
+            and obstacle.class_name.strip().lower() == self.portal_class_name
+            and thresholds.center_zone_min <= obstacle.center_x_ratio <= thresholds.center_zone_max
+        ]
+        if not candidates:
+            return None
+        return max(candidates, key=lambda obstacle: obstacle.confidence)
+
+    def update(
+        self,
+        obstacles: list[Obstacle],
+        thresholds: CommandThresholds,
+    ) -> PortalDecision:
+        portal = self._find_portal(obstacles, thresholds)
+
+        if self.state == PortalState.DUCKING:
+            if self.duck_remaining > 0:
+                self.duck_remaining -= 1
+                return PortalDecision(PortalState.DUCKING, "merunduk", self.verified_frames, portal.confidence if portal else 0.0)
+            self.reset()
+            return PortalDecision(PortalState.APPROACH, "maju")
+
+        if portal is None:
+            if self.state == PortalState.VERIFY:
+                self.reset()
+                return PortalDecision(PortalState.APPROACH, "maju")
+            return PortalDecision(PortalState.APPROACH, "maju")
+
+        if not self._portal_near(portal, thresholds):
+            if self.state == PortalState.VERIFY:
+                self.verified_frames = 0
+                self.state = PortalState.APPROACH
+            return PortalDecision(PortalState.APPROACH, "maju", confidence=portal.confidence)
+
+        if self.state == PortalState.APPROACH:
+            self.state = PortalState.VERIFY
+            self.verified_frames = 0
+
+        if portal.confidence >= self.verification_confidence:
+            self.verified_frames += 1
+        else:
+            self.verified_frames = 0
+
+        if self.verified_frames >= self.verification_frames:
+            self.state = PortalState.DUCKING
+            self.duck_remaining = max(0, self.duck_frames - 1)
+            return PortalDecision(
+                PortalState.DUCKING,
+                "merunduk",
+                self.verified_frames,
+                portal.confidence,
+            )
+
+        return PortalDecision(
+            PortalState.VERIFY,
+            "berhenti",
+            self.verified_frames,
+            portal.confidence,
+        )

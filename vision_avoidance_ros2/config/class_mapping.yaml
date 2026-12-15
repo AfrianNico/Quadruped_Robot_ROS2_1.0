@@ -47,11 +47,11 @@ model_input_size: 640
 #    dipakai untuk menentukan kapan robot mulai merunduk.
 # ====================================================================
 distance:
-  use_distance_based: false
+  use_distance_based: true
   camera_height: 0.30
   camera_tilt_deg: 15.0
-  focal_length_y: 500.0
-  principal_point_y: 240.0
+  focal_length_y: 662.549641
+  principal_point_y: 231.272829
   near_distance_stop_m: 0.4
   near_distance_turn_m: 0.8
   near_distance_duck_m: 0.8

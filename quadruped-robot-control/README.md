@@ -319,7 +319,6 @@ Konfigurasi utama sistem:
 | `DXL_BAUDRATE`              | 1000000    | Baud rate bus Dynamixel                         |
 | `CMD_BAUDRATE`              | 115200     | Baud rate USB Serial                            |
 | `BT_DEVICE_NAME`            | `ESP32_Robodog` | Nama device Bluetooth                     |
-| `PS3_MAC_ADDRESS`           | `02:00:00:00:00:00` | MAC address controller PS3           |
 | `PS3_DISCONNECT_TIMEOUT_MS` | 2000       | Timeout deteksi disconnect PS3 (ms)             |
 | `PS3_DEADZONE`              | 20         | Deadzone analog stick PS3                       |
 | `FORWARD_SATURATION_MAX`    | 127        | Saturasi maksimum input forward                 |
@@ -388,10 +387,10 @@ Kirim karakter tunggal melalui serial monitor:
 
 ### 4. Kontrol via PS3 Bluetooth
 1. Pastikan `ENABLE_PS3_INPUT = 1` di `system_config.h`
-2. Set `PS3_MAC_ADDRESS` sesuai MAC controller Anda
-3. Flash firmware dan pairing PS3
-4. Robot akan merespon analog stick kiri (kontrol continuous forward + turn)
-5. Robot berhenti otomatis jika PS3 disconnect > 2 detik
+2. Flash firmware dan lihat log startup untuk alamat Bluetooth ESP32 yang harus dipasangkan ke controller PS3.
+3. Program alamat ESP32 tersebut ke controller menggunakan alat pairing PS3 (mis. SixaxisPairTool atau `sixpair`), lalu nyalakan ulang controller.
+4. Pastikan log `Controller connected` muncul; robot merespon stik kiri (maju/mundur dan belok).
+5. Robot menghentikan input gerak segera saat callback disconnect diterima, dengan timeout notifikasi 2 detik sebagai fallback.
 
 ### 5. Kontrol via SPI (Orange Pi)
 1. Aktifkan SPI overlay di Orange Pi (`armbian-config` → System → Hardware → enable `spi0`)

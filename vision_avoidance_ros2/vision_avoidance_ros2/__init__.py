@@ -12,7 +12,14 @@ bukan lewat import package level.
 
 from vision_avoidance_ros2.cv_model import CvModel
 from vision_avoidance_ros2.obstacle_classifier import Obstacle, ObstacleClassifier, ObstacleType
-from vision_avoidance_ros2.command_logic import CommandStabilizer, CommandThresholds, decide_command
+from vision_avoidance_ros2.command_logic import (
+    CommandStabilizer,
+    CommandThresholds,
+    PortalDecision,
+    PortalState,
+    PortalStateMachine,
+    decide_command,
+)
 from vision_avoidance_ros2.distance_estimator import CameraGeometry, estimate_ground_distance
 from vision_avoidance_ros2.obstacle_tracker import ObstacleTracker
 
@@ -23,6 +30,9 @@ __all__ = [
     "ObstacleType",
     "CommandThresholds",
     "CommandStabilizer",
+    "PortalDecision",
+    "PortalState",
+    "PortalStateMachine",
     "decide_command",
     "ObstacleTracker",
     "CameraGeometry",
