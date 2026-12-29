@@ -48,10 +48,56 @@ model_input_size: 640
 # ====================================================================
 distance:
   use_distance_based: true
-  camera_height: 0.30
-  camera_tilt_deg: 15.0
+  camera_height: 0.245
+  camera_tilt_deg: 0.01
   focal_length_y: 662.549641
   principal_point_y: 231.272829
   near_distance_stop_m: 0.4
   near_distance_turn_m: 0.8
   near_distance_duck_m: 0.8
+
+# ====================================================================
+# 5) Edge-based bounding box refinement (opsional, Portal & Tiang)
+#
+#    Fitur ini TIDAK diaktifkan dari sini. Nyalakan/matikan lewat launch:
+#      ros2 launch vision_avoidance_ros2 vision_avoidance.launch.py \
+#        model_path:=... edge_refine_enabled:=true
+#    atau ROS parameter: -p edge_refine_enabled:=true
+#
+#    Bagian ini hanya berisi tuning. Bbox YOLO dipakai sebagai prior; garis
+#    tepi di crop ROI dicari dengan LSD untuk memperketat sisi kiri/kanan/atas
+#    (dan sisi bawah). Kalau gagal validasi, otomatis fallback ke bbox YOLO.
+#    Tracker tetap memakai bbox YOLO mentah; bbox refined dipakai untuk
+#    keputusan, gambar, area_ratio, dan distance_m.
+# ====================================================================
+edge_refinement:
+  # Kelas yang di-refine beserta topologinya:
+  #   portal = dua kaki vertikal + palang atas (Portal)
+  #   pole   = satu batang vertikal tunggal (Tiang)
+  # Kelas yang tidak terdaftar di sini otomatis memakai bbox YOLO.
+  class_names:
+    - Portal
+    - Tiang
+  topology:
+    Portal: portal
+    Tiang: pole
+  roi_margin_ratio: 0.15
+  max_line_tilt_deg: 12.0
+  min_vertical_line_ratio: 0.12
+  min_vertical_coverage_ratio: 0.22
+  min_horizontal_line_ratio: 0.18
+  min_top_bar_span_ratio: 0.45
+  max_side_shift_ratio: 0.15
+  min_size_ratio: 0.75
+  max_size_ratio: 1.05
+  # Validasi khusus topologi pole (tiang): bbox YOLO objek tipis biasanya
+  # lebih longgar di kiri/kanan, jadi batas geser & lebar minimum lebih permisif.
+  pole_max_side_shift_ratio: 0.30
+  pole_min_width_ratio: 0.45
+  # EMA per sisi antar-frame; reset otomatis kalau IoU rendah / objek hilang.
+  smoothing_enabled: true
+  smoothing_alpha: 0.4
+  smoothing_min_iou: 0.30
+  # Reset smoothing kalau satu sisi bergeser lebih dari rasio ini (thd lebar/tinggi).
+  smoothing_max_side_jump_ratio: 0.20
+  smoothing_max_age_s: 1.0

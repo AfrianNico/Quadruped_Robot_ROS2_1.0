@@ -96,16 +96,36 @@ ros2 launch vision_avoidance_ros2 vision_avoidance.launch.py \
 
 Cek output: `ros2 topic echo /quadruped/cmd_vision`
 
-Saat `debug_view:=true`, gunakan tombol pada jendela preview:
+Saat `debug_view:=true`, gunakan tombol pada jendela preview (kalau ada display):
 
 - `S`: simpan foto JPEG.
 - `R`: mulai atau berhenti merekam video AVI.
-- `Q` atau `Esc`: tutup preview; rekaman yang aktif akan disimpan dan ditutup.
+- `Q` atau `Esc`: tutup jendela preview; rekaman aktif disimpan. Node tetap berjalan.
 
 Foto dan video memakai frame debug yang sama dengan preview, termasuk bounding box,
-label kelas, confidence, jarak, perintah, dan statistik frame. Status rekaman serta
-panduan tombol ditampilkan di strip bawah. Hasil default masuk ke folder `captures/`
-relatif terhadap direktori kerja; ubah lokasinya dengan `debug_capture_dir:=/path/tujuan`.
+label kelas, confidence, jarak, perintah, dan statistik frame. Hasil default masuk
+ke folder `captures/` relatif terhadap direktori kerja; ubah lokasinya dengan
+`debug_capture_dir:=/path/tujuan`.
+
+### Kontrol debug jarak jauh / tanpa X11 (v0.5.3)
+
+- Jendela preview berjalan di **thread GUI terpisah** (default 15 FPS, tidak lagi
+  mengikuti `capture_rate_hz`). Kalau SSH X11 macet, hanya preview yang membeku;
+  capture, inferensi, publish command, dan telemetry tetap jalan.
+- Penulisan video (`cv2.VideoWriter`) dan `release()` berjalan di **thread writer
+  terpisah**; tombol `R`/perintah `stop` tidak memblokir main thread ROS.
+- Saat `debug_view:=true`, foto/rekam juga bisa dipicu lewat ROS topic
+  `debug_command_topic` (default `/vision_avoidance/debug_command`, `std_msgs/String`),
+  tanpa perlu fokus jendela X11 maupun display (mis. pakai `preview_enabled:=false`):
+
+  ```bash
+  ros2 topic pub --once /vision_avoidance/debug_command std_msgs/String "{data: 'toggle'}"
+  # perintah: start | stop | toggle | photo
+  ```
+
+- Untuk SSH X11 yang lambat, kurangi beban preview: `preview_fps:=10.0`,
+  `preview_scale:=0.5`, atau `preview_enabled:=false` lalu kendalikan via topic.
+  Video rekaman tetap memakai resolusi penuh dan FPS `capture_rate_hz` (maks 30).
 
 ---
 
@@ -118,6 +138,48 @@ relatif terhadap direktori kerja; ubah lokasinya dengan `debug_capture_dir:=/pat
 | `command_stability_frames` | 3 | Jumlah frame kandidat yang sama sebelum command normal berubah. `mundur` selalu langsung diterapkan. |
 | `obstacle_confirmation_frames` | 3 | Deteksi harus muncul berurutan sebanyak ini sebelum dipakai untuk command normal. |
 | `obstacle_hold_seconds` | 0.30 | Deteksi yang sudah valid dipertahankan selama durasi ini bila YOLO melewatkannya sesaat. |
+| `preview_enabled` | `true` | Tampilkan jendela preview bila ada display (set `false` untuk headless; kontrol via topic tetap aktif). |
+| `preview_fps` | 15.0 | FPS maksimum jendela preview (1-30), terpisah dari `capture_rate_hz`. |
+| `preview_scale` | 1.0 | Skala tampilan preview (0-1]; mis. `0.5` untuk mengurangi trafik X11/SSH. Rekaman tetap resolusi penuh. |
+| `debug_command_topic` | `/vision_avoidance/debug_command` | Topic `std_msgs/String` untuk perintah `start`, `stop`, `toggle`, `photo` saat `debug_view:=true`. |
+| `edge_refine_enabled` | `false` | Aktifkan YOLO + edge-based bounding box refinement (kelas di config `edge_refinement`, default `Portal` & `Tiang`). |
+
+### Edge-based bounding box refinement (opsional)
+
+Fitur ini memperketat bbox YOLO dengan mencari garis tepi objek di ROI frame
+yang sama (tanpa inferensi model kedua). Bbox YOLO tetap dipakai sebagai prior
+dan untuk asosiasi tracker; bbox refined dipakai untuk keputusan, gambar,
+`area_ratio`, dan `distance_m`. Kalau garis tepi tidak lolos validasi, bbox
+otomatis fallback ke bbox YOLO.
+
+```bash
+# default: nonaktif (perilaku sama seperti sebelumnya)
+ros2 launch vision_avoidance_ros2 vision_avoidance.launch.py \
+  model_path:=/home/orangepi/ros2_ws_qdrpd/src/Quadruped_Robot_ROS2_1.0/vision_avoidance_ros2/models/OAPA1_2 \
+  edge_refine_enabled:=false
+
+# aktifkan
+ros2 launch vision_avoidance_ros2 vision_avoidance.launch.py \
+  model_path:=/home/orangepi/ros2_ws_qdrpd/src/Quadruped_Robot_ROS2_1.0/vision_avoidance_ros2/models/OAPA1_2 \
+  edge_refine_enabled:=true \
+  debug_view:=true
+```
+
+Saat aktif dan `debug_view:=true`: bbox utama (berwarna) adalah bbox refined,
+sedangkan kotak tipis abu-abu adalah bbox YOLO mentah sebagai pembanding.
+Kartu status kiri-atas menampilkan `Edge refine ON: ok=<n> fb=<n> skip=<n>`
+(`ok` berhasil refine, `fb` fallback ke YOLO, `skip` kelas tidak di-refine).
+
+Tuning ada di `config/class_mapping.yaml` section `edge_refinement`. Dua
+topologi didukung: `Portal` (`portal`: dua kaki vertikal + palang atas) dan
+`Tiang` (`pole`: satu batang vertikal). Untuk `Tiang`, sisi bawah dicari dari
+kontak tiang dengan lantai sehingga `distance_m` lebih tepat; sisi atas
+memakai palang atas tiang kalau terdeteksi, kalau tidak tetap memakai bbox
+YOLO. Karena `distance_m` memakai sisi bawah bbox, sisi bawah tidak pernah
+dipanjangkan melewati bbox YOLO; kalau bukti garis tepi lemah atau validasi
+gagal, seluruh bbox fallback ke hasil YOLO. Kelas yang tidak terdaftar di
+`class_names` otomatis memakai bbox YOLO; kelas yang didaftarkan wajib punya
+mapping `topology` (`portal` atau `pole`).
 
 Di `config/class_mapping.yaml`, section `distance` (semua opsional):
 
@@ -175,6 +237,11 @@ dipanggil dari main thread. Worker thread cuma menyiapkan gambar
 (disimpan dengan `threading.Lock`), window sungguhan digambar oleh
 `_preview_timer_callback` yang berjalan di main thread ROS2 (lewat
 `create_timer` biasa, bukan thread manual).
+
+Catatan v0.5.3: diagram lama di bawah menjelaskan pembagian capture/worker.
+Preview GUI sekarang berjalan di thread `preview-gui` sendiri dan penulisan video
+di thread `debug-video-writer`, jadi `cv2.imshow`/`cv2.waitKey` maupun
+`VideoWriter.write()`/`release()` tidak lagi berjalan di main thread ROS.
 
 `self._stats = {"processed": ..., "dropped": ...}` dicatat untuk
 melihat seberapa sering frame dibuang karena worker tidak sanggup
